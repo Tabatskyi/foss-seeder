@@ -64,7 +64,7 @@
       {{end}}
       <button class="tab-btn" onclick="switchTab('rules-tab', this)">
         <span>📋 Tracked Rules</span>
-        <span id="tab-badge-rules" class="tab-badge">{{.Status.ActiveRulesCount}}</span>
+        <span id="tab-badge-rules" class="tab-badge" title="{{.Status.ActiveRulesCount}} active / {{.Status.TotalRulesCount}} total">{{.Status.TotalRulesCount}}</span>
       </button>
       <button class="tab-btn" onclick="switchTab('torrents-tab', this)">
         <span>🚀 Active Torrents</span>

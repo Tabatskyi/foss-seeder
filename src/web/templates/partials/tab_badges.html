@@ -5,4 +5,4 @@
 {{else}}
   <span id="tab-badge-feed" hx-swap-oob="true" class="tab-badge">{{if .Status}}{{.Status.CachedFeedCount}}{{else}}{{.CachedFeedCount}}{{end}}</span>
 {{end}}
-<span id="tab-badge-rules" hx-swap-oob="true" class="tab-badge">{{if .Status}}{{.Status.ActiveRulesCount}}{{else}}{{.ActiveRulesCount}}{{end}}</span>
+<span id="tab-badge-rules" hx-swap-oob="true" class="tab-badge"{{if .Status}} title="{{.Status.ActiveRulesCount}} active / {{.Status.TotalRulesCount}} total"{{end}}>{{if .Status}}{{.Status.TotalRulesCount}}{{else}}{{.TotalRulesCount}}{{end}}</span>

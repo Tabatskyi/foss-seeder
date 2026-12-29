@@ -403,3 +403,30 @@ func TestLogStreamSSEFlushesEventsAndClosesOnShutdown(t *testing.T) {
 		t.Errorf("SSE stream did not close promptly after srv.Close()")
 	}
 }
+
+func TestRulesTabBadgeShowsTotalCount(t *testing.T) {
+	srv, cfg, _ := newTestServer(t, nil, false, "http://127.0.0.1:1")
+	if err := cfg.SetRules([]config.TargetRule{
+		{Key: "enabled-rule", Name: "Enabled", TitleRegex: "Enabled", Enabled: true, AutoPurge: true},
+		{Key: "disabled-rule", Name: "Disabled", TitleRegex: "Disabled", Enabled: false, AutoPurge: true},
+	}); err != nil {
+		t.Fatalf("SetRules failed: %v", err)
+	}
+
+	for _, path := range []string{"/", "/partials/status"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", path, w.Code)
+		}
+		body := w.Body.String()
+		if !strings.Contains(body, "1 / 2") {
+			t.Errorf("GET %s expected status bar count '1 / 2'", path)
+		}
+		if !strings.Contains(body, `id="tab-badge-rules"`) || !strings.Contains(body, `title="1 active / 2 total">2</span>`) {
+			t.Errorf("GET %s expected #tab-badge-rules to display total count 2 with tooltip '1 active / 2 total'", path)
+		}
+	}
+}
