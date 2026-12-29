@@ -61,15 +61,14 @@ type userAgentTransport struct {
 }
 
 func (t *userAgentTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.Header.Get("User-Agent") == "" {
-		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 FOSSSeeder/1.0")
-		req.Header.Set("User-Agent", "qBittorrent/4.6.0 Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+	reqClone := req.Clone(req.Context())
+	if reqClone.Header.Get("User-Agent") == "" {
+		reqClone.Header.Set("User-Agent", "qBittorrent/4.6.0 Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 	}
-	if req.Header.Get("Accept") == "" {
-		req.Header.Set("Accept", "application/rss+xml, application/xml, text/xml, text/html, */*")
-		req.Header.Set("Accept", "*/*")
+	if reqClone.Header.Get("Accept") == "" {
+		reqClone.Header.Set("Accept", "application/rss+xml, application/xml, text/xml, */*")
 	}
-	return t.rt.RoundTrip(req)
+	return t.rt.RoundTrip(reqClone)
 }
 
 type Client struct {
@@ -238,7 +237,6 @@ func extractTorrentURL(entry *gofeed.Item) string {
 		}
 	}
 
-	// 3. Fallback to entry.Link
 	// 3. Check for direct download links in description or content
 	if match := htmlLinkRegex.FindStringSubmatch(entry.Description); len(match) > 1 {
 		return match[1]

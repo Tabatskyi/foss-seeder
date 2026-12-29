@@ -5,21 +5,31 @@
         <span>🚀 Active Torrents in qBittorrent ({{len .Torrents}})</span>
       </div>
       <div style="display: flex; gap: 8px;">
-        <button 
-          class="btn btn-sm" 
-          hx-get="/partials/torrents" 
+        <button
+          class="btn btn-sm"
+          hx-get="/partials/torrents"
           hx-target="#torrents-container"
+          hx-swap="outerHTML"
+          hx-disabled-elt="this"
         >
           🔄 Refresh Table
         </button>
       </div>
     </div>
 
-    {{if eq (len .Torrents) 0}}
-      <div style="text-align: center; padding: 40px; color: var(--text-secondary);">
-        <p style="font-size: 15px; margin-bottom: 8px;">No torrents found under category <code>{{.Category}}</code> in qBittorrent</p>
-        <p style="font-size: 12px;">Trigger a sync cycle or make sure qBittorrent is connected and running.</p>
+    {{if .ErrorMsg}}
+      <div class="alert-error" role="alert">
+        <span>⚠️ {{.ErrorMsg}}</span>
       </div>
+    {{end}}
+
+    {{if eq (len .Torrents) 0}}
+      {{if not .ErrorMsg}}
+        <div style="text-align: center; padding: 40px; color: var(--text-secondary);">
+          <p style="font-size: 15px; margin-bottom: 8px;">No torrents found under category <code>{{.Category}}</code> in qBittorrent</p>
+          <p style="font-size: 12px;">Trigger a sync cycle or make sure qBittorrent is connected and running.</p>
+        </div>
+      {{end}}
     {{else}}
       <div class="table-container">
         <table class="data-table">
@@ -76,10 +86,11 @@
                   {{.NumSeeds}} / {{.NumLeechs}}
                 </td>
                 <td style="text-align: right;">
-                  <button 
-                    class="btn btn-sm btn-danger" 
-                    hx-post="/api/torrents/delete?hash={{.Hash}}&delete_files=true" 
+                  <button
+                    class="btn btn-sm btn-danger"
+                    hx-post="/api/torrents/delete?hash={{urlquery .Hash}}&delete_files=true"
                     hx-target="#torrents-container"
+                    hx-swap="outerHTML"
                     hx-confirm="Delete torrent '{{.Name}}' and its files from disk?"
                     title="Delete torrent and files"
                   >

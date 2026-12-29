@@ -1,0 +1,136 @@
+<div id="feed-results-{{.ScopeID}}" class="feed-results">
+  {{if .ErrorMsg}}
+    <div class="alert-error" role="alert">
+      <span>⚠️ {{.ErrorMsg}}</span>
+    </div>
+  {{end}}
+
+  <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; padding: 4px 2px;">
+    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; color: var(--text-secondary);">
+      <span>
+        Showing <strong>{{len .Items}}</strong> releases{{if .SelectedFeed}} from <strong>{{feedDisplayName .SelectedFeed}}</strong>{{else}} across RSS feeds{{end}}{{if .Query}} matching "<strong>{{.Query}}</strong>"{{end}}
+      </span>
+      {{if gt .TotalSize 0}}
+        <span class="badge badge-info" style="font-size: 12px; padding: 4px 10px; font-weight: 600;" title="Total payload size of shown releases">
+          💾 Total Size: {{formatBytes .TotalSize}}
+        </span>
+      {{end}}
+    </div>
+
+    {{if gt (len .Items) 0}}
+      <div style="display: flex; align-items: center; gap: 8px;">
+        {{if gt .UntrackedCount 0}}
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            hx-post="/api/feed/track-all?items_only=true"
+            hx-target="#feed-results-{{.ScopeID}}"
+            hx-swap="outerHTML"
+            hx-include="#feed-filters-{{.ScopeID}}"
+            hx-disabled-elt="this"
+            hx-confirm="Track and queue all {{.UntrackedCount}} untracked releases in qBittorrent?"
+            title="Create tracking rules and queue all shown untracked releases in qBittorrent"
+          >
+            + Track All ({{.UntrackedCount}})
+          </button>
+        {{else}}
+          <span class="badge badge-success" style="font-size: 11px; padding: 6px 12px;">
+            ✓ All {{len .Items}} Tracked
+          </span>
+        {{end}}
+      </div>
+    {{end}}
+  </div>
+
+  {{if eq (len .Items) 0}}
+    {{if not .ErrorMsg}}
+      <div class="card" style="text-align: center; padding: 40px; color: var(--text-secondary);">
+        <p style="font-size: 16px; margin-bottom: 8px;">No matching software found</p>
+        <p style="font-size: 13px;">Try clearing your search query or refreshing the feed.</p>
+      </div>
+    {{end}}
+  {{else}}
+    <div class="feed-grid">
+      {{range .Items}}
+        <div class="feed-item-card {{if .IsTracked}}is-tracked{{end}}">
+          <div>
+            <div class="feed-item-header">
+              <span class="feed-item-title">{{.Item.Title}}</span>
+              <div style="display: flex; gap: 4px; align-items: center;">
+                {{if .IsTracked}}
+                  <span class="badge badge-success">Tracked</span>
+                {{else}}
+                  <span class="badge badge-muted">Untracked</span>
+                {{end}}
+              </div>
+            </div>
+
+            <div class="feed-item-meta" style="margin-top: 8px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center;">
+              <span>📅 {{.Item.Published}}</span>
+              {{if gt .Item.Size 0}}
+                <span class="badge badge-muted" style="font-size: 11px;" title="Payload size">
+                  💾 {{formatBytes .Item.Size}}
+                </span>
+              {{end}}
+              {{if .Item.SourceFeedName}}
+                <span class="badge badge-info" style="font-size: 11px;" title="{{.Item.SourceFeedURL}}">
+                  🏷️ {{.Item.SourceFeedName}}
+                </span>
+                {{if .Item.HasFeedDuplicate}}
+                  <span class="badge badge-success" style="font-size: 10px;" title="Same torrent also present in other feeds; prioritized from {{.Item.SourceFeedName}}">
+                    ⚡ Prioritized
+                  </span>
+                {{end}}
+              {{end}}
+              {{if .MatchingRuleKey}}
+                <span>📋 Rule: <code>{{.MatchingRuleKey}}</code></span>
+              {{end}}
+            </div>
+          </div>
+
+          <div class="feed-item-actions">
+            <a href="{{.Item.TorrentURL}}" target="_blank" rel="noopener noreferrer" class="btn btn-sm" title="Download .torrent directly">
+              📥 .torrent
+            </a>
+
+            {{if .IsTracked}}
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <span style="font-size: 12px; color: var(--text-secondary);">
+                  {{if .RuleEnabled}}Auto-Sync ON{{else}}Paused{{end}}
+                </span>
+                <label class="switch" title="Toggle active auto-syncing for this distro rule">
+                  <input
+                    type="checkbox"
+                    {{if .RuleEnabled}}checked{{end}}
+                    hx-post="/api/rules/toggle?key={{urlquery .MatchingRuleKey}}&view=feed&items_only=true"
+                    hx-target="#feed-results-{{$.ScopeID}}"
+                    hx-swap="outerHTML"
+                    hx-include="#feed-filters-{{$.ScopeID}}"
+                  />
+                  <span class="slider"></span>
+                </label>
+              </div>
+            {{else}}
+              <form
+                hx-post="/api/rules/add-from-feed"
+                hx-target="#feed-results-{{$.ScopeID}}"
+                hx-swap="outerHTML"
+                hx-include="#feed-filters-{{$.ScopeID}}"
+                style="margin: 0;"
+              >
+                <input type="hidden" name="title" value="{{.Item.Title}}" />
+                <input type="hidden" name="torrent_url" value="{{.Item.TorrentURL}}" />
+                <input type="hidden" name="item_feed_url" value="{{.Item.SourceFeedURL}}" />
+                <input type="hidden" name="selected_feed" value="{{$.SelectedFeed}}" />
+                <input type="hidden" name="items_only" value="true" />
+                <button type="submit" class="btn btn-primary btn-sm">
+                  + Track Distro
+                </button>
+              </form>
+            {{end}}
+          </div>
+        </div>
+      {{end}}
+    </div>
+  {{end}}
+</div>

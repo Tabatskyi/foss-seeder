@@ -34,41 +34,127 @@ type Status struct {
 }
 
 type Syncer struct {
-	cfg          *config.Config
-	feedClient   *feed.Client
-	qbitClient   *qbit.Client
-	sizeResolver *feed.SizeResolver
-	log          *logger.Logger
-	mu           sync.Mutex
-	statusMu     sync.RWMutex
-	lastSync     time.Time
-	lastError    string
-	isSyncing    bool
-	cachedFeed   []feed.Item
-	feedUpdated  time.Time
-	qbitVersion  string
-	qbitOnline   bool
+	cfg             *config.Config
+	feedClient      *feed.Client
+	qbitClient      *qbit.Client
+	sizeResolver    *feed.SizeResolver
+	log             *logger.Logger
+	mu              sync.Mutex
+	feedFetchMu     sync.Mutex
+	statusMu        sync.RWMutex
+	lastSync        time.Time
+	lastError       string
+	isSyncing       bool
+	feedRefreshing  bool
+	cachedFeed      []feed.Item
+	feedUpdated     time.Time
+	qbitVersion     string
+	qbitOnline      bool
+	scheduleResetCh chan struct{}
 }
 
 func New(cfg *config.Config, feedClient *feed.Client, qbitClient *qbit.Client, log *logger.Logger) *Syncer {
 	return &Syncer{
-		cfg:          cfg,
-		feedClient:   feedClient,
-		qbitClient:   qbitClient,
-		sizeResolver: feed.NewSizeResolver(),
-		log:          log,
+		cfg:             cfg,
+		feedClient:      feedClient,
+		qbitClient:      qbitClient,
+		sizeResolver:    feed.NewSizeResolver(),
+		log:             log,
+		scheduleResetCh: make(chan struct{}, 1),
 	}
 }
 
-func (s *Syncer) GetCachedFeed(ctx context.Context, forceRefresh bool) ([]feed.Item, error) {
-	s.statusMu.RLock()
-	if !forceRefresh && len(s.cachedFeed) > 0 && time.Since(s.feedUpdated) < 15*time.Minute {
-		feedCopy := make([]feed.Item, len(s.cachedFeed))
-		copy(feedCopy, s.cachedFeed)
-		s.statusMu.RUnlock()
-		return feedCopy, nil
+func copyFeedItems(items []feed.Item) []feed.Item {
+	if len(items) == 0 {
+		return nil
 	}
-	s.statusMu.RUnlock()
+	out := make([]feed.Item, len(items))
+	for i, it := range items {
+		if len(it.OtherFeedSources) > 0 {
+			others := make([]string, len(it.OtherFeedSources))
+			copy(others, it.OtherFeedSources)
+			it.OtherFeedSources = others
+		}
+		out[i] = it
+	}
+	return out
+}
+
+// NotifyConfigChanged wakes the scheduler loop so updated intervals take effect immediately.
+func (s *Syncer) NotifyConfigChanged() {
+	select {
+	case s.scheduleResetCh <- struct{}{}:
+	default:
+	}
+}
+
+// InvalidateFeedCache clears the cached feed items so the next fetch pulls fresh data.
+func (s *Syncer) InvalidateFeedCache() {
+	s.statusMu.Lock()
+	s.cachedFeed = nil
+	s.feedUpdated = time.Time{}
+	s.statusMu.Unlock()
+}
+
+// GetCachedFeedSnapshot returns a copy of the currently cached feed items without performing network I/O.
+func (s *Syncer) GetCachedFeedSnapshot() []feed.Item {
+	s.statusMu.RLock()
+	defer s.statusMu.RUnlock()
+	return copyFeedItems(s.cachedFeed)
+}
+
+func (s *Syncer) triggerBackgroundFeedRefresh() {
+	s.statusMu.Lock()
+	if s.feedRefreshing {
+		s.statusMu.Unlock()
+		return
+	}
+	s.feedRefreshing = true
+	s.statusMu.Unlock()
+
+	go func() {
+		defer func() {
+			s.statusMu.Lock()
+			s.feedRefreshing = false
+			s.statusMu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		_, _ = s.fetchAndCacheFeeds(ctx, true)
+	}()
+}
+
+func (s *Syncer) GetCachedFeed(ctx context.Context, forceRefresh bool) ([]feed.Item, error) {
+	if !forceRefresh {
+		s.statusMu.RLock()
+		if len(s.cachedFeed) > 0 {
+			feedCopy := copyFeedItems(s.cachedFeed)
+			stale := time.Since(s.feedUpdated) >= 15*time.Minute
+			s.statusMu.RUnlock()
+			if stale {
+				s.triggerBackgroundFeedRefresh()
+			}
+			return feedCopy, nil
+		}
+		s.statusMu.RUnlock()
+	}
+
+	return s.fetchAndCacheFeeds(ctx, forceRefresh)
+}
+
+func (s *Syncer) fetchAndCacheFeeds(ctx context.Context, forceRefresh bool) ([]feed.Item, error) {
+	s.feedFetchMu.Lock()
+	defer s.feedFetchMu.Unlock()
+
+	if !forceRefresh {
+		s.statusMu.RLock()
+		if len(s.cachedFeed) > 0 && time.Since(s.feedUpdated) < 15*time.Minute {
+			feedCopy := copyFeedItems(s.cachedFeed)
+			s.statusMu.RUnlock()
+			return feedCopy, nil
+		}
+		s.statusMu.RUnlock()
+	}
 
 	c := s.cfg.Get()
 	feedURLs := c.FeedURLs
@@ -76,20 +162,37 @@ func (s *Syncer) GetCachedFeed(ctx context.Context, forceRefresh bool) ([]feed.I
 		feedURLs = []string{c.FeedURL}
 	}
 
+	type feedResult struct {
+		items []feed.Item
+		err   error
+	}
+	results := make([]feedResult, len(feedURLs))
+
+	var wg sync.WaitGroup
+	for i, u := range feedURLs {
+		wg.Add(1)
+		go func(idx int, feedURL string) {
+			defer wg.Done()
+			items, err := s.feedClient.Fetch(ctx, feedURL)
+			results[idx] = feedResult{items: items, err: err}
+		}(i, u)
+	}
+	wg.Wait()
+
 	var allItems []feed.Item
 	itemIndexMap := make(map[string]int)
 	var fetchErrors []string
 
 	for priorityIdx, u := range feedURLs {
-		items, err := s.feedClient.Fetch(ctx, u)
-		if err != nil {
-			s.log.Warn("Failed to fetch RSS feed (%s): %v", u, err)
-			fetchErrors = append(fetchErrors, fmt.Sprintf("%s: %v", u, err))
+		res := results[priorityIdx]
+		if res.err != nil {
+			s.log.Warn("Failed to fetch RSS feed (%s): %v", u, res.err)
+			fetchErrors = append(fetchErrors, fmt.Sprintf("%s: %v", u, res.err))
 			continue
 		}
 		feedName := feed.FeedDisplayName(u)
 		feedPriority := priorityIdx + 1
-		for _, item := range items {
+		for _, item := range res.items {
 			item.SourceFeedURL = u
 			item.SourceFeedName = feedName
 			item.FeedPriority = feedPriority
@@ -142,7 +245,7 @@ func (s *Syncer) GetCachedFeed(ctx context.Context, forceRefresh bool) ([]feed.I
 		go s.resolveSizesInBackground(pendingURLs)
 	}
 
-	return allItems, nil
+	return copyFeedItems(allItems), nil
 }
 
 func (s *Syncer) resolveSizesInBackground(urls []string) {
@@ -162,14 +265,13 @@ func (s *Syncer) resolveSizesInBackground(urls []string) {
 	})
 }
 
-func (s *Syncer) GetFeedInfos(ctx context.Context) []FeedInfo {
+func (s *Syncer) buildFeedInfos(items []feed.Item) []FeedInfo {
 	c := s.cfg.Get()
 	feedURLs := c.FeedURLs
 	if len(feedURLs) == 0 && c.FeedURL != "" {
 		feedURLs = []string{c.FeedURL}
 	}
 
-	items, _ := s.GetCachedFeed(ctx, false)
 	counts := make(map[string]int)
 	for _, it := range items {
 		counts[it.SourceFeedURL]++
@@ -185,6 +287,16 @@ func (s *Syncer) GetFeedInfos(ctx context.Context) []FeedInfo {
 		}
 	}
 	return infos
+}
+
+// GetFeedInfosCached computes feed counts from the in-memory cache without performing network I/O.
+func (s *Syncer) GetFeedInfosCached() []FeedInfo {
+	return s.buildFeedInfos(s.GetCachedFeedSnapshot())
+}
+
+func (s *Syncer) GetFeedInfos(ctx context.Context) []FeedInfo {
+	items, _ := s.GetCachedFeed(ctx, false)
+	return s.buildFeedInfos(items)
 }
 
 func (s *Syncer) CheckQbitHealth(ctx context.Context) (bool, string) {
@@ -207,19 +319,22 @@ func (s *Syncer) CheckQbitHealth(ctx context.Context) (bool, string) {
 }
 
 func (s *Syncer) RunSync(ctx context.Context) error {
-	s.mu.Lock()
+	s.statusMu.Lock()
 	if s.isSyncing {
-		s.mu.Unlock()
+		s.statusMu.Unlock()
 		return fmt.Errorf("sync is already running")
 	}
 	s.isSyncing = true
-	s.mu.Unlock()
+	s.statusMu.Unlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	defer func() {
-		s.mu.Lock()
+		s.statusMu.Lock()
 		s.isSyncing = false
 		s.lastSync = time.Now()
-		s.mu.Unlock()
+		s.statusMu.Unlock()
 	}()
 
 	s.log.Info("Starting sync cycle...")
@@ -372,7 +487,11 @@ func (s *Syncer) RunSync(ctx context.Context) error {
 			} else {
 				for _, oldT := range familyTorrents {
 					if !feed.IsTorrentMatching(oldT.Name, expectedName) {
-						s.log.Warn("[%s] Purging obsolete version: %s (hash: %s)", key, oldT.Name, oldT.Hash[:8])
+						shortHash := oldT.Hash
+						if len(shortHash) > 8 {
+							shortHash = shortHash[:8]
+						}
+						s.log.Warn("[%s] Purging obsolete version: %s (hash: %s)", key, oldT.Name, shortHash)
 						if err := s.qbitClient.DeleteTorrent(ctx, oldT.Hash, true); err != nil {
 							s.log.Error("[%s] Error purging torrent %s: %v", key, oldT.Name, err)
 						} else {
@@ -404,10 +523,14 @@ func (s *Syncer) Start(ctx context.Context) {
 				interval = 43200
 			}
 
+			timer := time.NewTimer(time.Duration(interval) * time.Second)
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return
-			case <-time.After(time.Duration(interval) * time.Second):
+			case <-s.scheduleResetCh:
+				timer.Stop()
+			case <-timer.C:
 				_ = s.RunSync(ctx)
 			}
 		}

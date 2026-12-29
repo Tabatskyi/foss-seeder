@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -16,6 +17,27 @@ import (
 	"foss-seeder/internal/qbit"
 	"foss-seeder/internal/syncer"
 )
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func slicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
 
 func (s *Server) render(w http.ResponseWriter, name string, data any) {
 	var buf bytes.Buffer
@@ -42,18 +64,20 @@ func (s *Server) renderWithOOB(w http.ResponseWriter, name string, data any) {
 	_ = s.templates.ExecuteTemplate(&oobBuf, "status_bar.html", map[string]any{
 		"Status": status,
 	})
-	// Inject hx-swap-oob attribute into the rendered status bar
+	// Inject hx-swap-oob="outerHTML" attribute into the rendered status bar
 	oobHTML := strings.Replace(oobBuf.String(),
 		`id="status-bar"`,
-		`id="status-bar" hx-swap-oob="true"`,
+		`id="status-bar" hx-swap-oob="outerHTML"`,
 		1)
 	buf.WriteString(oobHTML)
 
-	// Append OOB tab badges
-	feedInfos := s.syncer.GetFeedInfos(context.Background())
+	// Append OOB tab badges using cached snapshot (no network I/O)
+	cfg := s.cfg.Get()
+	feedInfos := s.syncer.GetFeedInfosCached()
 	_ = s.templates.ExecuteTemplate(&buf, "tab_badges.html", map[string]any{
-		"Status":    status,
-		"FeedInfos": feedInfos,
+		"Status":           status,
+		"FeedInfos":        feedInfos,
+		"SeparateFeedTabs": cfg.SeparateFeedTabs,
 	})
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -63,33 +87,46 @@ func (s *Server) renderWithOOB(w http.ResponseWriter, name string, data any) {
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	cfg := s.cfg.Get()
-	status := s.syncer.Status()
 	feedInfos := s.syncer.GetFeedInfos(ctx)
 
-	feedData, _ := s.buildFeedData(ctx, "", "", false)
+	var feedData FeedData
+	if cfg.SeparateFeedTabs && len(feedInfos) > 0 {
+		feedData, _ = s.buildFeedData(ctx, "", feedInfos[0].URL, false, "feed-0")
+	} else {
+		feedData, _ = s.buildFeedData(ctx, "", "", false, "all")
+	}
 
-	torrents, _ := s.qbit.GetTorrents(ctx, cfg.QbitCategory)
+	qbitCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	torrents, torrentsErr := s.qbit.GetTorrents(qbitCtx, cfg.QbitCategory)
+	cancel()
+
+	torrentsData := TorrentsData{
+		Category: cfg.QbitCategory,
+		Torrents: torrents,
+	}
+	if torrentsErr != nil {
+		torrentsData.ErrorMsg = fmt.Sprintf("Unable to fetch torrents from qBittorrent: %v", torrentsErr)
+	}
+
+	status := s.syncer.Status()
 
 	data := IndexData{
-		Config:    cfg,
-		Status:    status,
-		FeedInfos: feedInfos,
-		FeedData:  feedData,
-		RulesData: s.buildRulesData(ctx, cfg, feedInfos),
-		TorrentsData: TorrentsData{
-			Category: cfg.QbitCategory,
-			Torrents: torrents,
-		},
-		Logs: s.log.History(),
+		Config:       cfg,
+		Status:       status,
+		FeedInfos:    feedInfos,
+		FeedData:     feedData,
+		RulesData:    s.buildRulesDataWithTorrents(cfg, feedInfos, torrents),
+		TorrentsData: torrentsData,
+		Logs:         s.log.History(),
 	}
 
 	s.render(w, "index.html", data)
 }
 
 func (s *Server) handlePartialStatus(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	cfg := s.cfg.Get()
 	status := s.syncer.Status()
-	feedInfos := s.syncer.GetFeedInfos(ctx)
+	feedInfos := s.syncer.GetFeedInfosCached()
 	var buf bytes.Buffer
 	if err := s.templates.ExecuteTemplate(&buf, "status_bar.html", map[string]any{
 		"Status": status,
@@ -98,8 +135,9 @@ func (s *Server) handlePartialStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.templates.ExecuteTemplate(&buf, "tab_badges.html", map[string]any{
-		"Status":    status,
-		"FeedInfos": feedInfos,
+		"Status":           status,
+		"FeedInfos":        feedInfos,
+		"SeparateFeedTabs": cfg.SeparateFeedTabs,
 	})
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = buf.WriteTo(w)
@@ -107,40 +145,45 @@ func (s *Server) handlePartialStatus(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handlePartialFeed(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query().Get("q")
-	feedURL := r.URL.Query().Get("feed_url")
-	if feedURL == "" {
-		feedURL = r.URL.Query().Get("feed_filter")
-	}
+	feedURL := firstNonEmpty(r.URL.Query().Get("feed_url"), r.URL.Query().Get("feed_filter"))
 	refresh := r.URL.Query().Get("refresh") == "true"
+	itemsOnly := r.URL.Query().Get("items_only") == "true"
+	scope := r.URL.Query().Get("scope")
 
-	feedData, err := s.buildFeedData(r.Context(), query, feedURL, refresh)
+	feedData, err := s.buildFeedData(r.Context(), query, feedURL, refresh, scope)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Error loading feed: %v", err), http.StatusInternalServerError)
-		return
-	}
-
-	if refresh && s.cfg.Get().SyncMode != "scheduled" {
+		feedData.ErrorMsg = fmt.Sprintf("Error loading feed: %v", err)
+	} else if refresh && s.cfg.Get().SyncMode != "scheduled" {
 		s.syncer.SyncIfImmediate(r.Context())
 	}
 
-	s.renderWithOOB(w, "feed_list.html", feedData)
+	tmplName := "feed_list.html"
+	if itemsOnly {
+		tmplName = "feed_results.html"
+	}
+	s.renderWithOOB(w, tmplName, feedData)
 }
 
 func (s *Server) handlePartialRules(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfg.Get()
-	feedInfos := s.syncer.GetFeedInfos(r.Context())
+	feedInfos := s.syncer.GetFeedInfosCached()
 	s.renderWithOOB(w, "rules_list.html", s.buildRulesData(r.Context(), cfg, feedInfos))
 }
 
 func (s *Server) handlePartialTorrents(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	qbitCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
 	cfg := s.cfg.Get()
-	torrents, _ := s.qbit.GetTorrents(ctx, cfg.QbitCategory)
+	torrents, err := s.qbit.GetTorrents(qbitCtx, cfg.QbitCategory)
 
-	s.renderWithOOB(w, "torrents_list.html", TorrentsData{
+	data := TorrentsData{
 		Category: cfg.QbitCategory,
 		Torrents: torrents,
-	})
+	}
+	if err != nil {
+		data.ErrorMsg = fmt.Sprintf("Unable to fetch torrents from qBittorrent: %v", err)
+	}
+	s.renderWithOOB(w, "torrents_list.html", data)
 }
 
 func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
@@ -154,42 +197,48 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleToggleRule(w http.ResponseWriter, r *http.Request) {
-	key := r.URL.Query().Get("key")
-	if key == "" {
-		key = r.FormValue("key")
-	}
+	key := firstNonEmpty(r.URL.Query().Get("key"), r.FormValue("key"))
 
 	if key != "" {
 		_, _ = s.cfg.ToggleRule(key)
 		s.log.Info("Toggled rule '%s'", key)
 	}
 
-	// Check if called from feed view or rules view
-	referer := r.Header.Get("HX-Current-URL")
-	query := r.URL.Query().Get("q")
-	if query == "" {
-		query = r.FormValue("q")
+	hxTarget := r.Header.Get("HX-Target")
+	view := firstNonEmpty(r.URL.Query().Get("view"), r.FormValue("view"))
+	isRulesView := view == "rules" || strings.Contains(hxTarget, "rules")
+
+	if isRulesView {
+		cfg := s.cfg.Get()
+		feedInfos := s.syncer.GetFeedInfosCached()
+		s.renderWithOOB(w, "rules_list.html", s.buildRulesData(r.Context(), cfg, feedInfos))
+		return
 	}
 
-	if strings.Contains(r.Header.Get("HX-Target"), "feed") || query != "" || !strings.Contains(referer, "rules") {
-		feedURL := r.URL.Query().Get("feed_url")
-		if feedURL == "" {
-			feedURL = r.FormValue("feed_url")
-		}
-		feedData, _ := s.buildFeedData(r.Context(), query, feedURL, false)
-		s.renderWithOOB(w, "feed_list.html", feedData)
-	} else {
-		cfg := s.cfg.Get()
-		feedInfos := s.syncer.GetFeedInfos(r.Context())
-		s.renderWithOOB(w, "rules_list.html", s.buildRulesData(r.Context(), cfg, feedInfos))
+	query := firstNonEmpty(r.URL.Query().Get("q"), r.FormValue("q"))
+	selectedFeed := firstNonEmpty(
+		r.URL.Query().Get("selected_feed"),
+		r.FormValue("selected_feed"),
+		r.URL.Query().Get("feed_url"),
+		r.FormValue("feed_url"),
+		r.URL.Query().Get("feed_filter"),
+		r.FormValue("feed_filter"),
+	)
+	scope := firstNonEmpty(r.URL.Query().Get("scope"), r.FormValue("scope"))
+	itemsOnly := r.URL.Query().Get("items_only") == "true" ||
+		r.FormValue("items_only") == "true" ||
+		strings.HasPrefix(hxTarget, "feed-results-")
+
+	feedData, _ := s.buildFeedData(r.Context(), query, selectedFeed, false, scope)
+	tmplName := "feed_list.html"
+	if itemsOnly {
+		tmplName = "feed_results.html"
 	}
+	s.renderWithOOB(w, tmplName, feedData)
 }
 
 func (s *Server) handleToggleAutoPurge(w http.ResponseWriter, r *http.Request) {
-	key := r.URL.Query().Get("key")
-	if key == "" {
-		key = r.FormValue("key")
-	}
+	key := firstNonEmpty(r.URL.Query().Get("key"), r.FormValue("key"))
 
 	if key != "" {
 		newState, err := s.cfg.ToggleAutoPurge(key)
@@ -199,7 +248,7 @@ func (s *Server) handleToggleAutoPurge(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cfg := s.cfg.Get()
-	feedInfos := s.syncer.GetFeedInfos(r.Context())
+	feedInfos := s.syncer.GetFeedInfosCached()
 	s.renderWithOOB(w, "rules_list.html", s.buildRulesData(r.Context(), cfg, feedInfos))
 }
 
@@ -245,7 +294,7 @@ func (s *Server) handleAddRule(w http.ResponseWriter, r *http.Request) {
 	s.log.Success("Added new rule '%s' (%s)", name, key)
 
 	cfg := s.cfg.Get()
-	feedInfos := s.syncer.GetFeedInfos(r.Context())
+	feedInfos := s.syncer.GetFeedInfosCached()
 	s.renderWithOOB(w, "rules_list.html", s.buildRulesData(r.Context(), cfg, feedInfos))
 }
 
@@ -261,13 +310,13 @@ func (s *Server) handleAddRuleFromFeed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	feedURL := strings.TrimSpace(r.FormValue("feed_url"))
+	itemFeedURL := strings.TrimSpace(firstNonEmpty(r.FormValue("item_feed_url"), r.FormValue("feed_url")))
 	displayName := cleanDisplayName(title)
 	if displayName == "" {
 		displayName = title
 	}
 	cfg := s.cfg.Get()
-	slug := generateUniqueSlug(cfg.Rules, displayName, feedURL)
+	slug := generateUniqueSlug(cfg.Rules, displayName, itemFeedURL)
 	regexPattern := generateSmartRegex(title)
 
 	rule := config.TargetRule{
@@ -276,31 +325,49 @@ func (s *Server) handleAddRuleFromFeed(w http.ResponseWriter, r *http.Request) {
 		TitleRegex: regexPattern,
 		Enabled:    true,
 		AutoPurge:  true,
-		FeedURL:    feedURL,
+		FeedURL:    itemFeedURL,
 	}
 
 	_ = s.cfg.SetRule(rule)
-	if feedURL != "" {
-		s.log.Success("Auto-created and tracked rule '%s' tied to %s [key: %s, regex: %s]", displayName, feed.FeedDisplayName(feedURL), slug, regexPattern)
+	if itemFeedURL != "" {
+		s.log.Success("Auto-created and tracked rule '%s' tied to %s [key: %s, regex: %s]", displayName, feed.FeedDisplayName(itemFeedURL), slug, regexPattern)
 	} else {
 		s.log.Success("Auto-created and tracked rule '%s' [key: %s, regex: %s]", displayName, slug, regexPattern)
 	}
 
 	torrentURL := strings.TrimSpace(r.FormValue("torrent_url"))
 	if cfg.SyncMode != "scheduled" {
-		if torrentURL != "" {
-			savePath := cfg.SavePath
-			_ = s.qbit.AddTorrent(r.Context(), torrentURL, cfg.QbitCategory, savePath, nil, cfg.SequentialDownload)
-		}
-		if rule.AutoPurge {
-			s.syncer.SyncIfImmediate(r.Context())
-		}
+		category := cfg.QbitCategory
+		savePath := cfg.SavePath
+		seqDl := cfg.SequentialDownload
+		autoPurge := rule.AutoPurge
+		go func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if torrentURL != "" {
+				if err := s.qbit.AddTorrent(bgCtx, torrentURL, category, savePath, nil, seqDl); err != nil {
+					s.log.Error("[%s] Failed to queue torrent in qBittorrent: %v", slug, err)
+				} else {
+					s.log.Success("[%s] Queued release in qBittorrent", slug)
+				}
+			}
+			if autoPurge {
+				s.syncer.SyncIfImmediate(bgCtx)
+			}
+		}()
 	}
 
 	query := r.FormValue("q")
-	selectedFeed := r.FormValue("selected_feed")
-	feedData, _ := s.buildFeedData(r.Context(), query, selectedFeed, false)
-	s.renderWithOOB(w, "feed_list.html", feedData)
+	selectedFeed := firstNonEmpty(r.FormValue("selected_feed"), r.FormValue("feed_filter"))
+	scope := r.FormValue("scope")
+	itemsOnly := r.FormValue("items_only") == "true" || strings.HasPrefix(r.Header.Get("HX-Target"), "feed-results-")
+
+	feedData, _ := s.buildFeedData(r.Context(), query, selectedFeed, false, scope)
+	tmplName := "feed_list.html"
+	if itemsOnly {
+		tmplName = "feed_results.html"
+	}
+	s.renderWithOOB(w, tmplName, feedData)
 }
 
 func (s *Server) handleTrackAll(w http.ResponseWriter, r *http.Request) {
@@ -311,19 +378,29 @@ func (s *Server) handleTrackAll(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	query := r.FormValue("q")
-	selectedFeed := r.FormValue("feed_url")
-	if selectedFeed == "" {
-		selectedFeed = r.FormValue("feed_filter")
-	}
+	selectedFeed := firstNonEmpty(r.FormValue("selected_feed"), r.FormValue("feed_url"), r.FormValue("feed_filter"))
+	scope := r.FormValue("scope")
+	itemsOnly := r.FormValue("items_only") == "true" || strings.HasPrefix(r.Header.Get("HX-Target"), "feed-results-")
 
-	feedData, err := s.buildFeedData(ctx, query, selectedFeed, false)
+	feedData, err := s.buildFeedData(ctx, query, selectedFeed, false, scope)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		feedData.ErrorMsg = fmt.Sprintf("Error loading feed: %v", err)
+		tmplName := "feed_list.html"
+		if itemsOnly {
+			tmplName = "feed_results.html"
+		}
+		s.renderWithOOB(w, tmplName, feedData)
 		return
 	}
 
 	cfg := s.cfg.Get()
-	addedCount := 0
+	var newRules []config.TargetRule
+	type pendingTorrent struct {
+		slug string
+		url  string
+	}
+	var toQueue []pendingTorrent
+
 	for _, item := range feedData.Items {
 		if item.IsTracked || item.Item.TorrentURL == "" {
 			continue
@@ -344,33 +421,53 @@ func (s *Server) handleTrackAll(w http.ResponseWriter, r *http.Request) {
 			AutoPurge:  true,
 			FeedURL:    item.Item.SourceFeedURL,
 		}
-		_ = s.cfg.SetRule(rule)
 		cfg.Rules[slug] = rule
-
-		if cfg.SyncMode != "scheduled" {
-			savePath := cfg.SavePath
-			_ = s.qbit.AddTorrent(ctx, item.Item.TorrentURL, cfg.QbitCategory, savePath, nil, cfg.SequentialDownload)
-			addedCount++
-		}
+		newRules = append(newRules, rule)
+		toQueue = append(toQueue, pendingTorrent{slug: slug, url: item.Item.TorrentURL})
 	}
 
-	if addedCount > 0 {
-		s.log.Success("Auto-created rules and queued %d releases in qBittorrent", addedCount)
+	if len(newRules) > 0 {
+		_ = s.cfg.SetRules(newRules)
+		s.log.Success("Auto-created %d tracking rule(s)", len(newRules))
 	}
 
-	if cfg.SyncMode != "scheduled" {
-		s.syncer.SyncIfImmediate(ctx)
+	if cfg.SyncMode != "scheduled" && len(toQueue) > 0 {
+		category := cfg.QbitCategory
+		savePath := cfg.SavePath
+		seqDl := cfg.SequentialDownload
+		go func(items []pendingTorrent) {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			addedCount := 0
+			failCount := 0
+			for _, pt := range items {
+				if err := s.qbit.AddTorrent(bgCtx, pt.url, category, savePath, nil, seqDl); err != nil {
+					failCount++
+					s.log.Error("[%s] Failed to queue torrent: %v", pt.slug, err)
+				} else {
+					addedCount++
+				}
+			}
+			if addedCount > 0 {
+				s.log.Success("Queued %d release(s) in qBittorrent", addedCount)
+			}
+			if failCount > 0 {
+				s.log.Warn("Failed to queue %d release(s) in qBittorrent", failCount)
+			}
+			s.syncer.SyncIfImmediate(bgCtx)
+		}(toQueue)
 	}
 
-	updatedFeedData, _ := s.buildFeedData(ctx, query, selectedFeed, false)
-	s.renderWithOOB(w, "feed_list.html", updatedFeedData)
+	updatedFeedData, _ := s.buildFeedData(ctx, query, selectedFeed, false, scope)
+	tmplName := "feed_list.html"
+	if itemsOnly {
+		tmplName = "feed_results.html"
+	}
+	s.renderWithOOB(w, tmplName, updatedFeedData)
 }
 
 func (s *Server) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
-	key := r.URL.Query().Get("key")
-	if key == "" {
-		key = r.FormValue("key")
-	}
+	key := firstNonEmpty(r.URL.Query().Get("key"), r.FormValue("key"))
 
 	if key != "" {
 		_ = s.cfg.DeleteRule(key)
@@ -378,13 +475,13 @@ func (s *Server) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cfg := s.cfg.Get()
-	feedInfos := s.syncer.GetFeedInfos(r.Context())
+	feedInfos := s.syncer.GetFeedInfosCached()
 	s.renderWithOOB(w, "rules_list.html", s.buildRulesData(r.Context(), cfg, feedInfos))
 }
 
 func (s *Server) handleDeleteTorrent(w http.ResponseWriter, r *http.Request) {
-	hash := r.URL.Query().Get("hash")
-	deleteFiles := r.URL.Query().Get("delete_files") == "true"
+	hash := firstNonEmpty(r.URL.Query().Get("hash"), r.FormValue("hash"))
+	deleteFiles := firstNonEmpty(r.URL.Query().Get("delete_files"), r.FormValue("delete_files")) == "true"
 
 	if hash != "" {
 		err := s.qbit.DeleteTorrent(r.Context(), hash, deleteFiles)
@@ -395,13 +492,18 @@ func (s *Server) handleDeleteTorrent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	ctx := r.Context()
+	qbitCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
 	cfg := s.cfg.Get()
-	torrents, _ := s.qbit.GetTorrents(ctx, cfg.QbitCategory)
-	s.renderWithOOB(w, "torrents_list.html", TorrentsData{
+	torrents, err := s.qbit.GetTorrents(qbitCtx, cfg.QbitCategory)
+	data := TorrentsData{
 		Category: cfg.QbitCategory,
 		Torrents: torrents,
-	})
+	}
+	if err != nil {
+		data.ErrorMsg = fmt.Sprintf("Unable to fetch torrents from qBittorrent: %v", err)
+	}
+	s.renderWithOOB(w, "torrents_list.html", data)
 }
 
 func (s *Server) handleToggleSeparateFeedTabs(w http.ResponseWriter, r *http.Request) {
@@ -415,6 +517,8 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+
+	oldCfg := s.cfg.Get()
 
 	qbitHost := strings.TrimSpace(r.FormValue("qbit_host"))
 	qbitUser := strings.TrimSpace(r.FormValue("qbit_user"))
@@ -448,10 +552,16 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.log.Error("Failed to save settings: %v", err)
 	} else {
+		updatedCfg := s.cfg.Get()
+		s.qbit.UpdateCredentials(updatedCfg.QbitHost, updatedCfg.QbitUser, updatedCfg.QbitPass)
+		if !slicesEqual(oldCfg.FeedURLs, updatedCfg.FeedURLs) {
+			s.syncer.InvalidateFeedCache()
+		}
+		s.syncer.NotifyConfigChanged()
 		s.log.Success("Settings updated successfully")
 	}
 
-	// If tab separation changed, refresh page
+	// If tab separation or settings changed, refresh page
 	if r.Header.Get("HX-Request") == "true" {
 		w.Header().Set("HX-Refresh", "true")
 	}
@@ -459,14 +569,37 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTestQbitConnection(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	online, msg := s.syncer.CheckQbitHealth(ctx)
+	_ = r.ParseForm()
+	cfg := s.cfg.Get()
+
+	host := strings.TrimSpace(r.FormValue("qbit_host"))
+	if host == "" {
+		host = cfg.QbitHost
+	}
+	user := strings.TrimSpace(r.FormValue("qbit_user"))
+	if user == "" {
+		user = cfg.QbitUser
+	}
+	pass := r.FormValue("qbit_pass")
+	if pass == "" {
+		pass = cfg.QbitPass
+	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if online {
-		_, _ = fmt.Fprintf(w, `<span style="color: var(--success); font-weight: 600;">✓ Connected (v%s)</span>`, msg)
+
+	testClient, err := qbit.NewClient(host, user, pass)
+	if err != nil {
+		_, _ = fmt.Fprintf(w, `<span style="color: var(--danger); font-weight: 600;">✗ %s</span>`, html.EscapeString(err.Error()))
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	ver, err := testClient.CheckHealth(ctx)
+	if err == nil {
+		_, _ = fmt.Fprintf(w, `<span style="color: var(--success); font-weight: 600;">✓ Connected (v%s)</span>`, html.EscapeString(ver))
 	} else {
-		_, _ = fmt.Fprintf(w, `<span style="color: var(--danger); font-weight: 600;">✗ %s</span>`, msg)
+		_, _ = fmt.Fprintf(w, `<span style="color: var(--danger); font-weight: 600;">✗ %s</span>`, html.EscapeString(err.Error()))
 	}
 }
 
@@ -477,26 +610,50 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Clear the server's global WriteTimeout for this long-lived SSE stream
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+
+	// Flush initial comment so EventSource transitions to OPEN immediately
+	if _, err := fmt.Fprint(w, ": connected\n\n"); err != nil {
+		return
+	}
+	flusher.Flush()
 
 	ch := s.log.Subscribe()
 	defer s.log.Unsubscribe(ch)
+
+	keepalive := time.NewTicker(25 * time.Second)
+	defer keepalive.Stop()
 
 	for {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-s.shutdownCh:
+			return
+		case <-keepalive.C:
+			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
 		case entry, ok := <-ch:
 			if !ok {
 				return
 			}
 			data, err := json.Marshal(entry)
-			if err == nil {
-				_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
-				flusher.Flush()
+			if err != nil {
+				continue
 			}
+			if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
+				return
+			}
+			flusher.Flush()
 		}
 	}
 }
@@ -597,8 +754,14 @@ func extractVersion(s string) string {
 }
 
 func (s *Server) buildRulesData(ctx context.Context, cfg *config.Config, feedInfos []syncer.FeedInfo) RulesData {
-	feedItems, _ := s.syncer.GetCachedFeed(ctx, false)
-	activeTorrents, _ := s.qbit.GetTorrents(ctx, cfg.QbitCategory)
+	qbitCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	activeTorrents, _ := s.qbit.GetTorrents(qbitCtx, cfg.QbitCategory)
+	cancel()
+	return s.buildRulesDataWithTorrents(cfg, feedInfos, activeTorrents)
+}
+
+func (s *Server) buildRulesDataWithTorrents(cfg *config.Config, feedInfos []syncer.FeedInfo, activeTorrents []qbit.Torrent) RulesData {
+	feedItems := s.syncer.GetCachedFeedSnapshot()
 
 	ruleViews := make(map[string]RuleItemView, len(cfg.Rules))
 

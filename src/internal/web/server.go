@@ -7,7 +7,9 @@ import (
 	"io/fs"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
+	"sync"
 
 	"foss-seeder/internal/config"
 	"foss-seeder/internal/feed"
@@ -21,12 +23,20 @@ import (
 )
 
 type Server struct {
-	cfg       *config.Config
-	syncer    *syncer.Syncer
-	qbit      *qbit.Client
-	log       *logger.Logger
-	router    chi.Router
-	templates *template.Template
+	cfg        *config.Config
+	syncer     *syncer.Syncer
+	qbit       *qbit.Client
+	log        *logger.Logger
+	router     chi.Router
+	templates  *template.Template
+	shutdownCh chan struct{}
+	closeOnce  sync.Once
+}
+
+func (s *Server) Close() {
+	s.closeOnce.Do(func() {
+		close(s.shutdownCh)
+	})
 }
 
 type FeedItemView struct {
@@ -37,6 +47,7 @@ type FeedItemView struct {
 }
 
 type FeedData struct {
+	ScopeID          string
 	Query            string
 	SelectedFeed     string
 	FeedInfos        []syncer.FeedInfo
@@ -44,6 +55,7 @@ type FeedData struct {
 	Items            []FeedItemView
 	TotalSize        int64
 	UntrackedCount   int
+	ErrorMsg         string
 }
 
 type RuleItemView struct {
@@ -62,6 +74,7 @@ type RulesData struct {
 type TorrentsData struct {
 	Category string
 	Torrents []qbit.Torrent
+	ErrorMsg string
 }
 
 type IndexData struct {
@@ -102,11 +115,12 @@ func NewServer(cfg *config.Config, s *syncer.Syncer, q *qbit.Client, l *logger.L
 	}
 
 	srv := &Server{
-		cfg:       cfg,
-		syncer:    s,
-		qbit:      q,
-		log:       l,
-		templates: tmpl,
+		cfg:        cfg,
+		syncer:     s,
+		qbit:       q,
+		log:        l,
+		templates:  tmpl,
+		shutdownCh: make(chan struct{}),
 	}
 
 	srv.setupRoutes()
@@ -155,24 +169,65 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.router.ServeHTTP(w, r)
 }
 
-func (s *Server) buildFeedData(ctx context.Context, query string, selectedFeed string, forceRefresh bool) (FeedData, error) {
+var safeScopeRegex = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
+
+func sanitizeScopeID(scope string) string {
+	clean := safeScopeRegex.ReplaceAllString(strings.TrimSpace(scope), "-")
+	clean = strings.Trim(clean, "-")
+	if clean == "" {
+		return "all"
+	}
+	return clean
+}
+
+func resolveScopeID(cfg *config.Config, feedInfos []syncer.FeedInfo, selectedFeed, explicitScope string) string {
+	if explicitScope != "" {
+		return sanitizeScopeID(explicitScope)
+	}
+	if cfg != nil && cfg.SeparateFeedTabs {
+		for i, fi := range feedInfos {
+			if fi.URL == selectedFeed {
+				return fmt.Sprintf("feed-%d", i)
+			}
+		}
+		if selectedFeed == "" && len(feedInfos) > 0 {
+			return "feed-0"
+		}
+	}
+	return "all"
+}
+
+func (s *Server) buildFeedData(ctx context.Context, query string, selectedFeed string, forceRefresh bool, explicitScope string) (FeedData, error) {
+	cfg := s.cfg.Get()
 	feedItems, err := s.syncer.GetCachedFeed(ctx, forceRefresh)
+	feedInfos := s.syncer.GetFeedInfosCached()
+	scopeID := resolveScopeID(cfg, feedInfos, selectedFeed, explicitScope)
 	if err != nil {
-		return FeedData{Query: query, SelectedFeed: selectedFeed}, err
+		return FeedData{
+			ScopeID:          scopeID,
+			Query:            query,
+			SelectedFeed:     selectedFeed,
+			FeedInfos:        feedInfos,
+			SeparateFeedTabs: cfg.SeparateFeedTabs,
+		}, err
 	}
 
-	cfg := s.cfg.Get()
-	feedInfos := s.syncer.GetFeedInfos(ctx)
-
-	// Compile active regexes
+	// Compile active regexes sorted by key for deterministic matching
 	type rulePattern struct {
 		key     string
 		feedURL string
 		enabled bool
 		regex   *regexp.Regexp
 	}
-	patterns := make([]rulePattern, 0, len(cfg.Rules))
-	for k, r := range cfg.Rules {
+	keys := make([]string, 0, len(cfg.Rules))
+	for k := range cfg.Rules {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	patterns := make([]rulePattern, 0, len(keys))
+	for _, k := range keys {
+		r := cfg.Rules[k]
 		if p, err := regexp.Compile("(?i)" + r.TitleRegex); err == nil {
 			patterns = append(patterns, rulePattern{key: k, feedURL: r.FeedURL, enabled: r.Enabled, regex: p})
 		}
@@ -216,6 +271,7 @@ func (s *Server) buildFeedData(ctx context.Context, query string, selectedFeed s
 	}
 
 	return FeedData{
+		ScopeID:          scopeID,
 		Query:            query,
 		SelectedFeed:     selectedFeed,
 		FeedInfos:        feedInfos,

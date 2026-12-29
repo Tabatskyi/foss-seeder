@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -26,7 +27,7 @@ func main() {
 	log := logger.GetDefault()
 	cfg := config.LoadConfig()
 
-	log.Info("Loaded configuration. Feed: %s", cfg.FeedURL)
+	log.Info("Loaded configuration. Feeds: %s", strings.Join(cfg.FeedURLs, ", "))
 	log.Info("Configured qBittorrent Host: %s, Category: %s", cfg.QbitHost, cfg.QbitCategory)
 
 	feedClient := feed.NewClient()
@@ -76,6 +77,7 @@ func main() {
 	sig := <-stopChan
 	log.Info("Received signal %v. Initiating graceful shutdown...", sig)
 	cancel()
+	srv.Close()
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()

@@ -106,36 +106,46 @@ func NewClient(baseURL, username, password string) (*Client, error) {
 	}, nil
 }
 
+func (c *Client) credentialsSnapshot() (baseURL, username, password string, loggedIn bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.baseURL, c.username, c.password, c.isLoggedIn
+}
+
 func (c *Client) UpdateCredentials(baseURL, username, password string) {
+	normalized := normalizeURL(baseURL)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.baseURL = normalizeURL(baseURL)
-	c.username = username
-	c.password = password
-	c.isLoggedIn = false
+	if c.baseURL != normalized || c.username != username || c.password != password {
+		c.baseURL = normalized
+		c.username = username
+		c.password = password
+		c.isLoggedIn = false
+	}
 }
 
 func (c *Client) Login(ctx context.Context) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	baseURL, username, password, _ := c.credentialsSnapshot()
 
-	loginURL := fmt.Sprintf("%s/api/v2/auth/login", c.baseURL)
+	loginURL := fmt.Sprintf("%s/api/v2/auth/login", baseURL)
 
 	data := url.Values{}
-	data.Set("username", c.username)
-	data.Set("password", c.password)
+	data.Set("username", username)
+	data.Set("password", password)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, loginURL, strings.NewReader(data.Encode()))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Referer", c.baseURL)
+	req.Header.Set("Referer", baseURL)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		c.mu.Lock()
 		c.isLoggedIn = false
+		c.mu.Unlock()
 		return fmt.Errorf("qBittorrent connection failed: %w", err)
 	}
 	defer resp.Body.Close()
@@ -146,32 +156,44 @@ func (c *Client) Login(ctx context.Context) error {
 	// qBittorrent returns 200 "Ok.", 200 "", or 204 No Content on success
 	// It returns 200 "Fails.", 401, or 403 on invalid credentials
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized || respStr == "Fails." {
+		c.mu.Lock()
 		c.isLoggedIn = false
+		c.mu.Unlock()
 		return fmt.Errorf("invalid qBittorrent username or password")
 	}
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+		c.mu.Lock()
 		c.isLoggedIn = false
+		c.mu.Unlock()
 		return fmt.Errorf("login failed with status %d: %s", resp.StatusCode, respStr)
 	}
 
+	c.mu.Lock()
 	c.isLoggedIn = true
+	c.mu.Unlock()
 	return nil
 }
 
 func (c *Client) ensureAuth(ctx context.Context) error {
-	if !c.isLoggedIn {
+	_, _, _, loggedIn := c.credentialsSnapshot()
+	if !loggedIn {
 		return c.Login(ctx)
 	}
 	return nil
 }
 
 func (c *Client) GetTorrents(ctx context.Context, category string) ([]Torrent, error) {
+	return c.getTorrents(ctx, category, true)
+}
+
+func (c *Client) getTorrents(ctx context.Context, category string, retry bool) ([]Torrent, error) {
 	if err := c.ensureAuth(ctx); err != nil {
 		return nil, err
 	}
 
-	reqURL := fmt.Sprintf("%s/api/v2/torrents/info", c.baseURL)
+	baseURL, _, _, _ := c.credentialsSnapshot()
+	reqURL := fmt.Sprintf("%s/api/v2/torrents/info", baseURL)
 	if category != "" {
 		reqURL += "?category=" + url.QueryEscape(category)
 	}
@@ -188,11 +210,13 @@ func (c *Client) GetTorrents(ctx context.Context, category string) ([]Torrent, e
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized {
-		// Re-login and retry once
+		if !retry {
+			return nil, fmt.Errorf("failed to get torrents: unauthorized (status %d)", resp.StatusCode)
+		}
 		if err := c.Login(ctx); err != nil {
 			return nil, err
 		}
-		return c.GetTorrents(ctx, category)
+		return c.getTorrents(ctx, category, false)
 	}
 
 	if resp.StatusCode != http.StatusOK {
@@ -208,11 +232,16 @@ func (c *Client) GetTorrents(ctx context.Context, category string) ([]Torrent, e
 }
 
 func (c *Client) AddTorrent(ctx context.Context, torrentURL, category, savePath string, tags []string, seqDl bool) error {
+	return c.addTorrent(ctx, torrentURL, category, savePath, tags, seqDl, true)
+}
+
+func (c *Client) addTorrent(ctx context.Context, torrentURL, category, savePath string, tags []string, seqDl, retry bool) error {
 	if err := c.ensureAuth(ctx); err != nil {
 		return err
 	}
 
-	addURL := fmt.Sprintf("%s/api/v2/torrents/add", c.baseURL)
+	baseURL, _, _, _ := c.credentialsSnapshot()
+	addURL := fmt.Sprintf("%s/api/v2/torrents/add", baseURL)
 
 	data := url.Values{}
 	data.Set("urls", torrentURL)
@@ -236,6 +265,7 @@ func (c *Client) AddTorrent(ctx context.Context, torrentURL, category, savePath 
 		return err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Referer", baseURL)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -244,10 +274,13 @@ func (c *Client) AddTorrent(ctx context.Context, torrentURL, category, savePath 
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized {
+		if !retry {
+			return fmt.Errorf("failed to add torrent: unauthorized (status %d)", resp.StatusCode)
+		}
 		if err := c.Login(ctx); err != nil {
 			return err
 		}
-		return c.AddTorrent(ctx, torrentURL, category, savePath, tags, seqDl)
+		return c.addTorrent(ctx, torrentURL, category, savePath, tags, seqDl, false)
 	}
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
@@ -259,11 +292,16 @@ func (c *Client) AddTorrent(ctx context.Context, torrentURL, category, savePath 
 }
 
 func (c *Client) DeleteTorrent(ctx context.Context, hash string, deleteFiles bool) error {
+	return c.deleteTorrent(ctx, hash, deleteFiles, true)
+}
+
+func (c *Client) deleteTorrent(ctx context.Context, hash string, deleteFiles, retry bool) error {
 	if err := c.ensureAuth(ctx); err != nil {
 		return err
 	}
 
-	delURL := fmt.Sprintf("%s/api/v2/torrents/delete", c.baseURL)
+	baseURL, _, _, _ := c.credentialsSnapshot()
+	delURL := fmt.Sprintf("%s/api/v2/torrents/delete", baseURL)
 
 	data := url.Values{}
 	data.Set("hashes", hash)
@@ -274,6 +312,7 @@ func (c *Client) DeleteTorrent(ctx context.Context, hash string, deleteFiles boo
 		return err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Referer", baseURL)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -282,10 +321,13 @@ func (c *Client) DeleteTorrent(ctx context.Context, hash string, deleteFiles boo
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized {
+		if !retry {
+			return fmt.Errorf("failed to delete torrent: unauthorized (status %d)", resp.StatusCode)
+		}
 		if err := c.Login(ctx); err != nil {
 			return err
 		}
-		return c.DeleteTorrent(ctx, hash, deleteFiles)
+		return c.deleteTorrent(ctx, hash, deleteFiles, false)
 	}
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
@@ -297,11 +339,16 @@ func (c *Client) DeleteTorrent(ctx context.Context, hash string, deleteFiles boo
 }
 
 func (c *Client) ToggleSequentialDownload(ctx context.Context, hash string) error {
+	return c.toggleSequentialDownload(ctx, hash, true)
+}
+
+func (c *Client) toggleSequentialDownload(ctx context.Context, hash string, retry bool) error {
 	if err := c.ensureAuth(ctx); err != nil {
 		return err
 	}
 
-	toggleURL := fmt.Sprintf("%s/api/v2/torrents/toggleSequentialDownload", c.baseURL)
+	baseURL, _, _, _ := c.credentialsSnapshot()
+	toggleURL := fmt.Sprintf("%s/api/v2/torrents/toggleSequentialDownload", baseURL)
 
 	data := url.Values{}
 	data.Set("hashes", hash)
@@ -311,6 +358,7 @@ func (c *Client) ToggleSequentialDownload(ctx context.Context, hash string) erro
 		return err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Referer", baseURL)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -318,15 +366,35 @@ func (c *Client) ToggleSequentialDownload(ctx context.Context, hash string) erro
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized {
+		if !retry {
+			return fmt.Errorf("failed to toggle sequential download: unauthorized (status %d)", resp.StatusCode)
+		}
+		if err := c.Login(ctx); err != nil {
+			return err
+		}
+		return c.toggleSequentialDownload(ctx, hash, false)
+	}
+
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("failed to toggle sequential download (%d): %s", resp.StatusCode, string(body))
+	}
+
 	return nil
 }
 
 func (c *Client) CheckHealth(ctx context.Context) (string, error) {
+	return c.checkHealth(ctx, true)
+}
+
+func (c *Client) checkHealth(ctx context.Context, retry bool) (string, error) {
 	if err := c.ensureAuth(ctx); err != nil {
 		return "", err
 	}
 
-	verURL := fmt.Sprintf("%s/api/v2/app/version", c.baseURL)
+	baseURL, _, _, _ := c.credentialsSnapshot()
+	verURL := fmt.Sprintf("%s/api/v2/app/version", baseURL)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, verURL, nil)
 	if err != nil {
 		return "", err
@@ -337,6 +405,16 @@ func (c *Client) CheckHealth(ctx context.Context) (string, error) {
 		return "", err
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized {
+		if !retry {
+			return "", fmt.Errorf("health check unauthorized (status %d)", resp.StatusCode)
+		}
+		if err := c.Login(ctx); err != nil {
+			return "", err
+		}
+		return c.checkHealth(ctx, false)
+	}
 
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("health check status %d", resp.StatusCode)

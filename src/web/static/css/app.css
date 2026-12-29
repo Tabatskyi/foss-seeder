@@ -571,9 +571,45 @@ input:checked + .slider:before {
   animation: spin 1s linear infinite;
 }
 
+.spin-on-request {
+  display: none;
+}
+
 .htmx-request .spin-on-request {
   display: inline-block;
   animation: spin 1s linear infinite;
+}
+
+.alert-error {
+  background: rgba(218, 54, 51, 0.15);
+  border: 1px solid rgba(248, 81, 73, 0.4);
+  color: #ff7b72;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  margin-bottom: 16px;
+  font-size: 13px;
+}
+
+.toast-container {
+  position: fixed;
+  bottom: 20px;
+  right: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 200;
+  max-width: 380px;
+}
+
+.toast {
+  background: #2d1b1e;
+  border: 1px solid var(--danger);
+  color: #ffdcd7;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow);
+  font-size: 13px;
+  word-break: break-word;
 }
 
 /* Responsive adjustments */

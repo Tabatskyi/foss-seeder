@@ -20,14 +20,16 @@
     </div>
 
     <div class="header-actions">
-      <button 
-        class="btn btn-primary" 
-        hx-post="/api/sync" 
-        hx-target="#status-bar"
-        hx-indicator="#sync-spinner"
+      <button
+        class="btn btn-primary"
+        hx-post="/api/sync"
+        hx-target="#status-bar-wrapper"
+        hx-swap="innerHTML"
+        hx-indicator="this"
+        hx-disabled-elt="this"
         title="Execute sync cycle immediately"
       >
-        <span id="sync-spinner" class="spin-on-request" style="display: none;">🔄</span>
+        <span id="sync-spinner" class="spin-on-request">🔄</span>
         <span>⚡ Sync Now</span>
       </button>
 
@@ -41,7 +43,7 @@
   <main class="app-container">
 
     <!-- Status Bar / Stats Grid -->
-    <div hx-get="/partials/status" hx-trigger="every 30s" hx-target="this" hx-swap="innerHTML">
+    <div id="status-bar-wrapper" hx-get="/partials/status" hx-trigger="every 30s" hx-target="this" hx-swap="innerHTML" hx-sync="this:drop">
       {{template "status_bar.html" .}}
     </div>
 
@@ -75,12 +77,25 @@
     <!-- Tab 1: Distro Selector or Separate Feed Tabs -->
     {{if .Config.SeparateFeedTabs}}
       {{range $i, $feed := .FeedInfos}}
-        <section id="feed-tab-{{$i}}" class="tab-pane" data-feed-url="{{$feed.URL}}" style="{{if ne $i 0}}display: none;{{end}}">
-          <div hx-get="/partials/feed?feed_url={{$feed.URL}}" hx-trigger="load" hx-target="this" hx-swap="innerHTML"></div>
+        <section
+          id="feed-tab-{{$i}}"
+          class="tab-pane"
+          data-feed-url="{{$feed.URL}}"
+          data-scope="feed-{{$i}}"
+          data-loaded="{{if eq $i 0}}true{{else}}false{{end}}"
+          style="{{if ne $i 0}}display: none;{{end}}"
+        >
+          {{if eq $i 0}}
+            {{template "feed_list.html" $.FeedData}}
+          {{else}}
+            <div class="feed-tab-placeholder" style="text-align: center; padding: 40px; color: var(--text-secondary);">
+              Loading {{$feed.Name}}…
+            </div>
+          {{end}}
         </section>
       {{end}}
     {{else}}
-      <section id="selector-tab" class="tab-pane">
+      <section id="selector-tab" class="tab-pane" data-scope="all" data-loaded="true">
         {{template "feed_list.html" .FeedData}}
       </section>
     {{end}}
@@ -120,17 +135,20 @@
 
   </main>
 
+  <!-- Toast Notification Container -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
   <!-- Settings Modal -->
-  <div id="settings-modal" class="modal-backdrop">
+  <div id="settings-modal" class="modal-backdrop" onclick="if (event.target === this) closeSettingsModal();">
     <div class="modal-content">
       <div class="card-header" style="margin-bottom: 20px;">
         <h2 style="font-size: 18px; font-weight: 700;">⚙️ Application Settings</h2>
-        <button class="btn btn-sm" onclick="closeSettingsModal()">✕</button>
+        <button type="button" class="btn btn-sm" onclick="closeSettingsModal()">✕</button>
       </div>
 
-      <form hx-post="/api/settings" hx-target="#status-bar" onsubmit="setTimeout(closeSettingsModal, 200);">
+      <form id="settings-form" hx-post="/api/settings" hx-target="#status-bar-wrapper" hx-swap="innerHTML">
         <div style="display: flex; flex-direction: column; gap: 16px;">
-          
+
           <div class="form-group">
             <label class="form-label">qBittorrent Host URL</label>
             <input type="text" name="qbit_host" value="{{.Config.QbitHost}}" required class="form-control" placeholder="e.g. http://localhost:8080" />
@@ -206,11 +224,18 @@
           </div>
 
           <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 16px; border-top: 1px solid var(--border-color); padding-top: 16px;">
-            <button type="button" class="btn btn-blue btn-sm" hx-post="/api/qbit/test" hx-target="#test-conn-result">
+            <button
+              type="button"
+              class="btn btn-blue btn-sm"
+              hx-post="/api/qbit/test"
+              hx-include="closest form"
+              hx-target="#test-conn-result"
+              hx-disabled-elt="this"
+            >
               🔍 Test Connection
             </button>
             <span id="test-conn-result" style="font-size: 12px;"></span>
-            
+
             <div style="display: flex; gap: 8px;">
               <button type="button" class="btn btn-sm" onclick="closeSettingsModal()">Cancel</button>
               <button type="submit" class="btn btn-sm btn-primary">Save Changes</button>
@@ -223,6 +248,24 @@
   </div>
 
   <script>
+    function showToast(message) {
+      const container = document.getElementById('toast-container');
+      if (!container) return;
+      const toast = document.createElement('div');
+      toast.className = 'toast';
+      toast.textContent = message;
+      container.appendChild(toast);
+      setTimeout(() => toast.remove(), 5000);
+    }
+
+    function markFeedTabsDirty() {
+      document.querySelectorAll('.tab-pane[data-scope]').forEach(pane => {
+        if (pane.dataset.loaded === 'true') {
+          pane.dataset.dirty = 'true';
+        }
+      });
+    }
+
     function switchTab(tabId, el) {
       document.querySelectorAll('.tab-pane').forEach(p => p.style.display = 'none');
       document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
@@ -231,11 +274,40 @@
       if (el) el.classList.add('active');
 
       if (tabId === 'torrents-tab') {
-        htmx.ajax('GET', '/partials/torrents', '#torrents-container');
+        htmx.ajax('GET', '/partials/torrents', {target: '#torrents-container', swap: 'outerHTML'});
+        return;
+      }
+
+      if (tabId === 'rules-tab') {
+        htmx.ajax('GET', '/partials/rules', {target: '#rules-container', swap: 'outerHTML'});
+        return;
+      }
+
+      if (activePane && activePane.dataset.scope) {
+        const scope = activePane.dataset.scope;
+        const feedUrl = activePane.dataset.feedUrl || '';
+        if (activePane.dataset.loaded !== 'true') {
+          activePane.dataset.loaded = 'true';
+          activePane.dataset.dirty = 'false';
+          const url = '/partials/feed?feed_url=' + encodeURIComponent(feedUrl) + '&scope=' + encodeURIComponent(scope);
+          htmx.ajax('GET', url, {target: activePane, swap: 'innerHTML'});
+        } else if (activePane.dataset.dirty === 'true') {
+          activePane.dataset.dirty = 'false';
+          const resultsEl = document.getElementById('feed-results-' + scope);
+          const filterForm = document.getElementById('feed-filters-' + scope);
+          if (resultsEl) {
+            const params = new URLSearchParams(filterForm ? new FormData(filterForm) : undefined);
+            params.set('items_only', 'true');
+            params.set('scope', scope);
+            htmx.ajax('GET', '/partials/feed?' + params.toString(), {target: resultsEl, swap: 'outerHTML'});
+          }
+        }
       }
     }
 
     function openSettingsModal() {
+      const result = document.getElementById('test-conn-result');
+      if (result) result.textContent = '';
       document.getElementById('settings-modal').classList.add('open');
     }
 
@@ -243,32 +315,91 @@
       document.getElementById('settings-modal').classList.remove('open');
     }
 
-    // Auto-scroll and append Server-Sent Events (SSE) logs
+    document.addEventListener('keydown', function(e) {
+      if (e.key === 'Escape') closeSettingsModal();
+    });
+
+    // Track rule mutations and close settings modal cleanly on successful save
+    document.body.addEventListener('htmx:afterRequest', function(e) {
+      const elt = e.detail && e.detail.elt;
+      const path = e.detail && e.detail.pathInfo && e.detail.pathInfo.requestPath;
+      if (e.detail && e.detail.successful) {
+        if (elt && elt.id === 'settings-form') {
+          closeSettingsModal();
+        }
+        if (path && (path.startsWith('/api/rules/add') || path.startsWith('/api/rules/delete') || path.startsWith('/api/rules/toggle'))) {
+          const isRulesTarget = (e.detail.target && e.detail.target.id === 'rules-container') ||
+            (elt && elt.getAttribute && elt.getAttribute('hx-target') === '#rules-container');
+          if (isRulesTarget) {
+            markFeedTabsDirty();
+          }
+        }
+      }
+    });
+
+    document.body.addEventListener('htmx:responseError', function(e) {
+      const xhr = e.detail && e.detail.xhr;
+      const text = xhr && xhr.responseText ? xhr.responseText.trim() : '';
+      const status = xhr ? xhr.status : '';
+      showToast(text || ('Request failed (HTTP ' + status + ')'));
+    });
+
+    document.body.addEventListener('htmx:sendError', function() {
+      showToast('Network error: unable to reach server');
+    });
+
+    // Server-Sent Events (SSE) live log stream with safe DOM construction
     const eventSource = new EventSource('/api/logs/stream');
+    const MAX_LOG_ENTRIES = 500;
+
     eventSource.onmessage = function(e) {
       try {
         const entry = JSON.parse(e.data);
         const logConsole = document.getElementById('log-console');
         if (!logConsole) return;
 
+        const isNearBottom = logConsole.scrollHeight - logConsole.scrollTop - logConsole.clientHeight < 60;
+
         const row = document.createElement('div');
         row.className = 'log-entry';
-        row.innerHTML = `
-          <span class="log-time">${entry.timestamp}</span>
-          <span class="log-lvl ${entry.level}">[${entry.level}]</span>
-          <span class="log-msg">${escapeHtml(entry.message)}</span>
-        `;
+
+        const timeSpan = document.createElement('span');
+        timeSpan.className = 'log-time';
+        timeSpan.textContent = entry.timestamp || '';
+
+        const lvlSpan = document.createElement('span');
+        const level = entry.level || 'INFO';
+        lvlSpan.className = 'log-lvl ' + level;
+        lvlSpan.textContent = '[' + level + ']';
+
+        const msgSpan = document.createElement('span');
+        msgSpan.className = 'log-msg';
+        msgSpan.textContent = entry.message || '';
+
+        row.appendChild(timeSpan);
+        row.appendChild(lvlSpan);
+        row.appendChild(msgSpan);
         logConsole.appendChild(row);
-        logConsole.scrollTop = logConsole.scrollHeight;
+
+        while (logConsole.children.length > MAX_LOG_ENTRIES) {
+          logConsole.removeChild(logConsole.firstChild);
+        }
+
+        if (isNearBottom) {
+          logConsole.scrollTop = logConsole.scrollHeight;
+        }
       } catch (err) {
-        console.error("SSE parse error", err);
+        console.error('SSE parse error', err);
       }
     };
 
-    function escapeHtml(str) {
-      if (!str) return '';
-      return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    function closeLogStream() {
+      if (eventSource && eventSource.readyState !== EventSource.CLOSED) {
+        eventSource.close();
+      }
     }
+    window.addEventListener('beforeunload', closeLogStream);
+    window.addEventListener('pagehide', closeLogStream);
   </script>
 </body>
 </html>

@@ -270,6 +270,19 @@ func (c *Config) SetRule(rule TargetRule) error {
 	return c.Save()
 }
 
+func (c *Config) SetRules(rules []TargetRule) error {
+	if len(rules) == 0 {
+		return nil
+	}
+	c.mu.Lock()
+	for _, rule := range rules {
+		c.Rules[rule.Key] = rule
+	}
+	c.mu.Unlock()
+
+	return c.Save()
+}
+
 func (c *Config) ToggleRule(key string) (bool, error) {
 	c.mu.Lock()
 	rule, exists := c.Rules[key]

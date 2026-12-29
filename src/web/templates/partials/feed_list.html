@@ -1,31 +1,35 @@
-<div id="feed-container">
-  <div class="filter-bar">
+<div class="feed-pane" data-scope="{{.ScopeID}}" data-feed-url="{{.SelectedFeed}}">
+  <form id="feed-filters-{{.ScopeID}}" class="filter-bar" onsubmit="return false;">
+    <input type="hidden" name="scope" value="{{.ScopeID}}" />
     <div class="search-input-wrapper">
       <span class="search-icon">🔍</span>
-      <input 
-        type="text" 
-        name="q" 
-        value="{{.Query}}" 
-        placeholder="Filter software, distros, or architectures (e.g. arch, cachy, debian, x86_64, aarch64)..." 
+      <input
+        type="text"
+        name="q"
+        value="{{.Query}}"
+        placeholder="Filter software, distros, or architectures (e.g. arch, cachy, debian, x86_64, aarch64)..."
         class="search-input"
-        hx-get="/partials/feed" 
-        hx-target="#feed-container" 
-        hx-trigger="keyup changed delay:250ms, search"
-        hx-include="[name='q'], [name='feed_filter'], [name='feed_url']"
+        hx-get="/partials/feed?items_only=true"
+        hx-target="#feed-results-{{.ScopeID}}"
+        hx-swap="outerHTML"
+        hx-trigger="input changed delay:250ms, search"
+        hx-include="#feed-filters-{{.ScopeID}}"
+        hx-sync="#feed-results-{{.ScopeID}}:replace"
         autocomplete="off"
       />
     </div>
 
     {{if not .SeparateFeedTabs}}
       {{if gt (len .FeedInfos) 1}}
-        <select 
-          name="feed_filter" 
-          class="form-control" 
+        <select
+          name="feed_filter"
+          class="form-control"
           style="width: auto; font-size: 12px; height: 34px; padding: 4px 10px;"
-          hx-get="/partials/feed"
-          hx-target="#feed-container"
+          hx-get="/partials/feed?items_only=true"
+          hx-target="#feed-results-{{.ScopeID}}"
+          hx-swap="outerHTML"
           hx-trigger="change"
-          hx-include="[name='q']"
+          hx-include="#feed-filters-{{.ScopeID}}"
         >
           <option value="" {{if eq .SelectedFeed ""}}selected{{end}}>🌐 All Feeds</option>
           {{range .FeedInfos}}
@@ -39,130 +43,19 @@
       {{end}}
     {{end}}
 
-    <button 
-      class="btn btn-sm" 
-      hx-get="/partials/feed?refresh=true{{if .SelectedFeed}}&feed_url={{.SelectedFeed}}{{end}}" 
-      hx-target="#feed-container"
-      hx-include="[name='q'], [name='feed_filter']"
+    <button
+      type="button"
+      class="btn btn-sm"
+      hx-get="/partials/feed?refresh=true&items_only=true"
+      hx-target="#feed-results-{{.ScopeID}}"
+      hx-swap="outerHTML"
+      hx-include="#feed-filters-{{.ScopeID}}"
+      hx-disabled-elt="this"
       title="Fetch latest updates from RSS feeds"
     >
       🔄 Refresh Feed
     </button>
-  </div>
+  </form>
 
-  <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; padding: 4px 2px;">
-    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; color: var(--text-secondary);">
-      <span>
-        Showing <strong>{{len .Items}}</strong> releases{{if .SelectedFeed}} from <strong>{{feedDisplayName .SelectedFeed}}</strong>{{else}} across RSS feeds{{end}}{{if .Query}} matching "<strong>{{.Query}}</strong>"{{end}}
-      </span>
-      {{if gt .TotalSize 0}}
-        <span class="badge badge-info" style="font-size: 12px; padding: 4px 10px; font-weight: 600;" title="Total payload size of shown releases">
-          💾 Total Size: {{formatBytes .TotalSize}}
-        </span>
-      {{end}}
-    </div>
-
-    {{if gt (len .Items) 0}}
-      <div style="display: flex; align-items: center; gap: 8px;">
-        {{if gt .UntrackedCount 0}}
-          <button 
-            class="btn btn-primary btn-sm"
-            hx-post="/api/feed/track-all"
-            hx-target="#feed-container"
-            hx-include="[name='q'], [name='feed_filter'], [name='feed_url']"
-            hx-confirm="Track and queue all {{.UntrackedCount}} untracked releases in qBittorrent?"
-            title="Create tracking rules and queue all shown untracked releases in qBittorrent"
-          >
-            + Track All ({{.UntrackedCount}})
-          </button>
-        {{else}}
-          <span class="badge badge-success" style="font-size: 11px; padding: 6px 12px;">
-            ✓ All {{len .Items}} Tracked
-          </span>
-        {{end}}
-      </div>
-    {{end}}
-  </div>
-
-  {{if eq (len .Items) 0}}
-    <div class="card" style="text-align: center; padding: 40px; color: var(--text-secondary);">
-      <p style="font-size: 16px; margin-bottom: 8px;">No matching software found</p>
-      <p style="font-size: 13px;">Try clearing your search query or refreshing the feed.</p>
-    </div>
-  {{else}}
-    <div class="feed-grid">
-      {{range .Items}}
-        <div class="feed-item-card {{if .IsTracked}}is-tracked{{end}}">
-          <div>
-            <div class="feed-item-header">
-              <span class="feed-item-title">{{.Item.Title}}</span>
-              <div style="display: flex; gap: 4px; align-items: center;">
-                {{if .IsTracked}}
-                  <span class="badge badge-success">Tracked</span>
-                {{else}}
-                  <span class="badge badge-muted">Untracked</span>
-                {{end}}
-              </div>
-            </div>
-
-            <div class="feed-item-meta" style="margin-top: 8px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center;">
-              <span>📅 {{.Item.Published}}</span>
-              {{if gt .Item.Size 0}}
-                <span class="badge badge-muted" style="font-size: 11px;" title="Payload size">
-                  💾 {{formatBytes .Item.Size}}
-                </span>
-              {{end}}
-              {{if .Item.SourceFeedName}}
-                <span class="badge badge-info" style="font-size: 11px;" title="{{.Item.SourceFeedURL}}">
-                  🏷️ {{.Item.SourceFeedName}}
-                </span>
-                {{if .Item.HasFeedDuplicate}}
-                  <span class="badge badge-success" style="font-size: 10px;" title="Same torrent also present in other feeds; prioritized from {{.Item.SourceFeedName}}">
-                    ⚡ Prioritized
-                  </span>
-                {{end}}
-              {{end}}
-              {{if .MatchingRuleKey}}
-                <span>📋 Rule: <code>{{.MatchingRuleKey}}</code></span>
-              {{end}}
-            </div>
-          </div>
-
-          <div class="feed-item-actions">
-            <a href="{{.Item.TorrentURL}}" target="_blank" rel="noopener noreferrer" class="btn btn-sm" title="Download .torrent directly">
-              📥 .torrent
-            </a>
-
-            {{if .IsTracked}}
-              <div style="display: flex; align-items: center; gap: 8px;">
-                <span style="font-size: 12px; color: var(--text-secondary);">
-                  {{if .RuleEnabled}}Auto-Sync ON{{else}}Paused{{end}}
-                </span>
-                <label class="switch" title="Toggle active auto-syncing for this distro rule">
-                  <input 
-                    type="checkbox" 
-                    {{if .RuleEnabled}}checked{{end}}
-                    hx-post="/api/rules/toggle?key={{.MatchingRuleKey}}" 
-                    hx-target="#feed-container"
-                    hx-include="[name='q'], [name='feed_filter'], [name='feed_url']"
-                  />
-                  <span class="slider"></span>
-                </label>
-              </div>
-            {{else}}
-              <form hx-post="/api/rules/add-from-feed" hx-target="#feed-container" hx-include="[name='q'], [name='feed_filter']" style="margin: 0;">
-                <input type="hidden" name="title" value="{{.Item.Title}}" />
-                <input type="hidden" name="torrent_url" value="{{.Item.TorrentURL}}" />
-                <input type="hidden" name="feed_url" value="{{.Item.SourceFeedURL}}" />
-                <input type="hidden" name="selected_feed" value="{{$.SelectedFeed}}" />
-                <button type="submit" class="btn btn-primary btn-sm">
-                  + Track Distro
-                </button>
-              </form>
-            {{end}}
-          </div>
-        </div>
-      {{end}}
-    </div>
-  {{end}}
+  {{template "feed_results.html" .}}
 </div>
